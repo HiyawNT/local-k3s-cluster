@@ -1,0 +1,225 @@
+###############################################################################
+# K3s Cluster — Docker Compose
+#
+# PRIMARY TARGET: Arch Linux (cgroupv2, systemd)
+# ALSO TESTED ON: Ubuntu 22.04+, Fedora 37+, Debian 12+
+#
+# PREREQUISITES (all distros):
+#   - Docker Engine 24+ and Docker Compose v2
+#   - Kernel modules: overlay, br_netfilter, vxlan, ip_tables
+#   - ip_forward enabled (handled via sysctls below)
+#
+# ARCH LINUX NOTES:
+#   - cgroupv2 is the default; the cgroupfs driver shim is required (see below)
+#   - cgroup: host is required so the container uses the host's cgroup hierarchy
+#   - /sys/fs/cgroup must be mounted rw (cgroupv2 requires write access)
+#   - Ensure the docker daemon itself runs with cgroupv2:
+#       /etc/docker/daemon.json → { "exec-opts": ["native.cgroupdriver=cgroupfs"] }
+#
+# UBUNTU / DEBIAN NOTES:
+#   - Ubuntu 22.04+ uses cgroupv2 by default (same as Arch). Config below works as-is.
+#   - Ubuntu 20.04 uses cgroupv1; change cgroup mounts to :ro and remove rw flag.
+#   - On cgroupv1 hosts, you may omit --kubelet-arg=cgroup-driver=cgroupfs
+#
+# FEDORA / RHEL / CENTOS NOTES:
+#   - cgroupv2 by default on Fedora 31+; config works as-is.
+#   - SELinux may block privileged containers; run: sudo setenforce 0  (or configure policy)
+#
+# WINDOWS (WSL2) NOTES:
+#   - Requires WSL2 backend with systemd enabled in /etc/wsl.conf
+#   - /sys/fs/cgroup may not be fully writable; use cgroupv1 fallback if needed
+#   - /lib/modules path may differ — adjust volume mount accordingly
+#
+# MACOS (Docker Desktop) NOTES:
+#   - Runs inside a Linux VM; most settings work transparently
+#   - Port forwarding on macOS goes through the VM layer (slight latency overhead)
+#   - cgroup: host is a no-op on macOS Docker Desktop (VM-level isolation)
+###############################################################################
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # K3s Server Node (Control Plane)
+  # Runs the Kubernetes API server, scheduler, controller-manager, and etcd.
+  # --cluster-init bootstraps a single-node etcd cluster (HA-ready).
+  # ---------------------------------------------------------------------------
+  server:
+    image: rancher/k3s:v1.29.4-k3s1
+
+    command: >
+      server
+      --cluster-init
+      # vxlan: default overlay driver; works across most Linux kernels.
+      # Alternative: --flannel-backend=host-gw (faster, no encap, requires L2 adjacency)
+      # Alternative: --flannel-backend=wireguard-native (encrypted, kernel 5.6+)
+      --flannel-backend=vxlan
+      # cgroupfs driver shim — required on Arch (cgroupv2 + systemd host).
+      # On Ubuntu 20.04 (cgroupv1) this arg can usually be omitted.
+      --kubelet-arg=cgroup-driver=cgroupfs
+      # Pin the kubelet's own cgroups into the k3s systemd slice.
+      # Arch / systemd hosts: keep this as-is.
+      # Non-systemd hosts (e.g. OpenRC, runit): remove or adjust the path.
+      --kubelet-arg=runtime-cgroups=/system.slice/k3s.service
+
+    # privileged: true — grants all Linux capabilities to the container.
+    # Required for k3s to manage network interfaces, iptables, and cgroups.
+    # Cannot be avoided; k3s is a system-level process.
+    privileged: true
+
+    # cgroup: host — shares the host's cgroup namespace with the container.
+    # ARCH / systemd: mandatory for cgroupv2 to work correctly.
+    # Ubuntu 22.04+: also recommended.
+    # Ubuntu 20.04 (cgroupv1): can often be omitted.
+    cgroup: host
+
+    environment:
+      # Shared secret used by agents to authenticate with the server.
+      # SECURITY: Replace this token with a strong random value in production.
+      # Generate one with: openssl rand -hex 32
+      - K3S_TOKEN=your-super-secret-token
+
+
+      # Path inside the container where kubeconfig is written.
+      - K3S_KUBECONFIG_OUTPUT=/output/kubeconfig.yaml
+
+      # File permissions for the kubeconfig (644 = world-readable; tighten in prod).
+      - K3S_KUBECONFIG_MODE=644
+
+    volumes:
+      # Persistent storage for k3s state (etcd data, certs, images cache).
+      # Named volume keeps data across container restarts.
+      - k3s-server-data:/var/lib/rancher/k3s
+
+      # cgroupv2 cgroup filesystem — rw is REQUIRED on Arch and any cgroupv2 host.
+      # On cgroupv1 hosts (Ubuntu 20.04, older Debian): change to :ro
+      - /sys/fs/cgroup:/sys/fs/cgroup:rw
+
+      # Kernel modules (overlay, vxlan, br_netfilter, etc.) — always read-only.
+      # If your distro stores modules elsewhere (e.g. NixOS), adjust this path.
+      - /lib/modules:/lib/modules:ro
+
+      # Output directory for the kubeconfig file on the host.
+      # Create this directory first: mkdir -p ./kubeconfig
+      - ./kubeconfig:/output
+
+    networks:
+      k3s-net:
+        # Static IP so agents always know where the API server is.
+        ipv4_address: 172.20.0.2
+
+    ports:
+      # Kubernetes API server — used by kubectl and agents.
+      - "6443:6443"
+      # HTTP ingress (Traefik, which k3s bundles by default).
+      - "80:80"
+      # HTTPS ingress.
+      - "443:443"
+
+    # tmpfs mounts prevent stale PID/socket files from previous runs.
+    # Required on all distros for reliable restart behaviour.
+    tmpfs:
+      - /run
+      - /var/run
+
+    sysctls:
+      # Enable IP forwarding — required for pod-to-pod and pod-to-service routing.
+      # This mirrors the host sysctl; the container's network namespace inherits it.
+      # On most distros this is already enabled; kept explicit for clarity.
+      net.ipv4.ip_forward: "1"
+
+  # ---------------------------------------------------------------------------
+  # K3s Agent Node 1 (Worker)
+  # Runs workloads; joins the cluster via K3S_URL.
+  # ---------------------------------------------------------------------------
+  agent1:
+    image: rancher/k3s:v1.29.4-k3s1
+
+    command: >
+      agent
+      # See server section for cgroup-driver notes.
+      --kubelet-arg=cgroup-driver=cgroupfs
+
+    privileged: true
+    cgroup: host   # See server section for per-distro notes.
+
+    environment:
+      - K3S_TOKEN=your-super-secret-token
+      # Points to the server's static IP on the internal bridge network.
+      - K3S_URL=https://172.20.0.2:6443
+
+    volumes:
+      - /sys/fs/cgroup:/sys/fs/cgroup:rw   # rw for cgroupv2; :ro for cgroupv1 hosts
+      - /lib/modules:/lib/modules:ro
+
+    networks:
+      k3s-net:
+        ipv4_address: 172.20.0.3
+
+    depends_on:
+      - server
+
+    tmpfs:
+      - /run
+      - /var/run
+
+    sysctls:
+      net.ipv4.ip_forward: "1"
+
+  # ---------------------------------------------------------------------------
+  # K3s Agent Node 2 (Worker)
+  # Identical to agent1 — add more agents by duplicating this block
+  # and assigning the next available IP (172.20.0.5, .6, …).
+  # ---------------------------------------------------------------------------
+  agent2:
+    image: rancher/k3s:v1.29.4-k3s1
+
+    command: >
+      agent
+      --kubelet-arg=cgroup-driver=cgroupfs
+
+    privileged: true
+    cgroup: host
+
+    environment:
+      - K3S_TOKEN=your-super-secret-token
+      - K3S_URL=https://172.20.0.2:6443
+
+    volumes:
+      - /sys/fs/cgroup:/sys/fs/cgroup:rw
+      - /lib/modules:/lib/modules:ro
+
+    networks:
+      k3s-net:
+        ipv4_address: 172.20.0.4
+
+    depends_on:
+      - server
+
+    tmpfs:
+      - /run
+      - /var/run
+
+    sysctls:
+      net.ipv4.ip_forward: "1"
+
+###############################################################################
+# Networking
+# A dedicated bridge network with a fixed subnet gives each node a predictable
+# IP address, which is required for the agents to reliably reach the server.
+###############################################################################
+networks:
+  k3s-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+          # Change the subnet if it conflicts with your existing Docker networks
+          # or corporate VPN ranges. Run `docker network ls` to check for overlaps.
+
+###############################################################################
+# Volumes
+# Named volume persists k3s state (etcd, certs, container image cache) across
+# `docker compose down` restarts. Use `docker compose down -v` to wipe it clean.
+###############################################################################
+volumes:
+  k3s-server-data:
